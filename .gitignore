@@ -13,6 +13,9 @@ channels.txt
 # Лог LLM-вызовов (создаётся при каждом запуске)
 digest_llm.log
 
+# SQLite-состояние: watermark, история, кэш LLM
+digest_state.db*
+
 # Python
 __pycache__/
 *.pyc

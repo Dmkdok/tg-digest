@@ -26,12 +26,15 @@ digest of a busy 600+ message chat took over an hour and was
 impractical for a daily cron job.
 """
 
+import argparse
 import asyncio
 import fcntl
+import hashlib
 import http.client
 import json
 import os
 import re
+import sqlite3
 import ssl
 import sys
 import time
@@ -84,6 +87,20 @@ SESSION_FILE  = Path(os.environ.get("TG_SESSION_FILE", str(BASE_DIR / "session")
 CHANNELS_FILE = Path(os.environ.get("TG_CHANNELS_FILE", str(BASE_DIR / "channels.txt")))
 FILLER_FILE   = Path(os.environ.get("TG_FILLER_FILE", str(BASE_DIR / "filler_words.txt")))
 HOURS_BACK    = int(os.environ.get("DIGEST_HOURS_BACK", "24"))
+# ── Watermark / история / лимиты ─────────────────────────────────────────────
+# Окно при «нормальном» запуске ограничено: после простоя (сервер выключен
+# неделю) дайджест не вываливает всё пропущенное, а берёт только последний
+# период и предупреждает об пропуске (см. build_digest).
+MAX_WINDOW_HOURS = float(os.environ.get("DIGEST_MAX_WINDOW_HOURS", "30"))
+GAP_WARN_HOURS   = float(os.environ.get("DIGEST_GAP_WARN_HOURS", "36"))
+# Потолок сообщений на канал за прогон: один глобальный лимит, без настройки
+# по каналам. Заведомо выше обычного шумного чата (500 — как у Telebrief);
+# если упёрлись — берём последние N, в шапке секции это видно.
+MAX_MESSAGES     = int(os.environ.get("DIGEST_MAX_MESSAGES", "500"))
+# SQLite-состояние и история: чистится по возрасту и по размеру файла.
+STATE_DB         = Path(os.environ.get("DIGEST_STATE_DB", str(BASE_DIR / "digest_state.db")))
+RETENTION_DAYS   = float(os.environ.get("DIGEST_RETENTION_DAYS", "30"))
+MAX_DB_MB        = float(os.environ.get("DIGEST_MAX_DB_MB", "100"))
 MAX_MSG_LEN   = 1000    # обрезка одного сообщения (было 300, а в шумных чатах — 80)
 CHUNK_CHAR_BUDGET = 40_000   # бюджет map-чанка в символах: по тексту, не по числу сообщений
 MAX_CHUNKS_PER_CHANNEL = 8   # потолок вызовов на канал; шумные получают бюджет шире
@@ -205,6 +222,199 @@ def load_channels() -> list[str | int]:
     return channels
 
 
+# ── SQLite: watermark, история сообщений, кэш LLM ────────────────────────────
+# Один файл рядом со скриптом (DIGEST_STATE_DB):
+#   state     — по каналу: последний msg.id, попавший в дайджест, и время
+#               последнего прогона. Watermark: не дублируем сообщения на стыке
+#               суток и не теряем их молча при сбое/простое;
+#   messages  — прочитанные сообщения (история для --since/--until и будущего поиска);
+#   llm_cache — готовые ответы LLM по sha256(промпта): повторный прогон не платит.
+# Файл держится в узде на каждом прогоне: по возрасту (DIGEST_RETENTION_DAYS)
+# и по размеру (DIGEST_MAX_DB_MB).
+_DB_WRITABLE = True          # False в dry-run / ручных запросах: ничего не пишем
+_DB_CONN: sqlite3.Connection | None = None
+_DB_OPEN_FAILED = False
+
+DB_SCHEMA = """
+CREATE TABLE IF NOT EXISTS state (
+    channel       TEXT PRIMARY KEY,
+    last_msg_id   INTEGER NOT NULL DEFAULT 0,
+    last_msg_date REAL,
+    last_run_at   REAL,
+    updated_at    REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messages (
+    channel    TEXT NOT NULL,
+    msg_id     INTEGER NOT NULL,
+    date       REAL,
+    author     TEXT,
+    text       TEXT,
+    link       TEXT,
+    reactions  INTEGER,
+    fetched_at REAL NOT NULL,
+    PRIMARY KEY (channel, msg_id)
+);
+CREATE INDEX IF NOT EXISTS messages_fetched_idx ON messages(fetched_at);
+CREATE TABLE IF NOT EXISTS llm_cache (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS llm_cache_created_idx ON llm_cache(created_at);
+"""
+
+
+def _db_connect() -> sqlite3.Connection | None:
+    """Соединение с STATE_DB. В read-only режиме не создаёт файл, если его нет."""
+    global _DB_CONN, _DB_OPEN_FAILED
+    if _DB_CONN is not None:
+        return _DB_CONN
+    if _DB_OPEN_FAILED:
+        return None
+    if not _DB_WRITABLE and not STATE_DB.exists():
+        return None
+    try:
+        if _DB_WRITABLE:
+            STATE_DB.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(STATE_DB), timeout=30)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA synchronous=NORMAL")
+        if _DB_WRITABLE:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.executescript(DB_SCHEMA)
+        _DB_CONN = conn
+        return conn
+    except Exception as e:
+        _DB_OPEN_FAILED = True
+        _log(f"WARN: SQLite {STATE_DB} недоступна ({e}) — работаю без истории/кэша")
+        return None
+
+
+def _state_get(conn: sqlite3.Connection | None, channel: str | int) -> dict | None:
+    if conn is None:
+        return None
+    row = conn.execute(
+        "SELECT last_msg_id, last_msg_date, last_run_at FROM state WHERE channel=?",
+        (str(channel),)).fetchone()
+    return dict(row) if row is not None else None
+
+
+def _state_mark_run(conn: sqlite3.Connection | None, channel: str | int, *,
+                    last_msg_id: int | None = None,
+                    last_msg_date: float | None = None) -> None:
+    """Отмечает успешный прогон канала; двигает watermark, только если передан
+    новый msg.id (больший, чем сохранённый)."""
+    if conn is None or not _DB_WRITABLE:
+        return
+    now = time.time()
+    channel = str(channel)
+    row = conn.execute("SELECT last_msg_id FROM state WHERE channel=?", (channel,)).fetchone()
+    if row is None:
+        conn.execute(
+            "INSERT INTO state (channel, last_msg_id, last_msg_date, last_run_at, updated_at) "
+            "VALUES (?,?,?,?,?)",
+            (channel, int(last_msg_id or 0), last_msg_date, now, now))
+    elif last_msg_id:
+        conn.execute(
+            "UPDATE state SET last_msg_id=MAX(last_msg_id, ?), last_msg_date=?, "
+            "last_run_at=?, updated_at=? WHERE channel=?",
+            (int(last_msg_id), last_msg_date, now, now, channel))
+    else:
+        conn.execute("UPDATE state SET last_run_at=?, updated_at=? WHERE channel=?",
+                     (now, now, channel))
+    conn.commit()
+
+
+def _messages_store(conn: sqlite3.Connection | None, channel: str | int,
+                    messages: list[dict]) -> None:
+    if conn is None or not _DB_WRITABLE or not messages:
+        return
+    fetched_at = time.time()
+    conn.executemany(
+        "INSERT OR REPLACE INTO messages "
+        "(channel, msg_id, date, author, text, link, reactions, fetched_at) "
+        "VALUES (?,?,?,?,?,?,?,?)",
+        [(str(channel), int(m["id"]), m["date"].timestamp(), m.get("author") or "",
+          m.get("text") or "", m.get("link"), int(m.get("reactions") or 0), fetched_at)
+         for m in messages])
+    conn.commit()
+
+
+def _cache_get(conn: sqlite3.Connection | None, prompt: str) -> str | None:
+    if conn is None:
+        return None
+    key = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+    try:
+        row = conn.execute("SELECT value, created_at FROM llm_cache WHERE key=?",
+                           (key,)).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    if time.time() - float(row["created_at"]) > RETENTION_DAYS * 86400:
+        if _DB_WRITABLE:
+            conn.execute("DELETE FROM llm_cache WHERE key=?", (key,))
+            conn.commit()
+        return None
+    return row["value"]
+
+
+def _cache_put(conn: sqlite3.Connection | None, prompt: str, value: str) -> None:
+    if conn is None or not _DB_WRITABLE:
+        return
+    key = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+    try:
+        conn.execute("INSERT OR REPLACE INTO llm_cache (key, value, created_at) VALUES (?,?,?)",
+                     (key, value, time.time()))
+        conn.commit()
+    except sqlite3.Error as e:
+        _log(f"WARN: кэш LLM не записан: {e}")
+
+
+def _db_size_bytes(conn: sqlite3.Connection) -> int:
+    pc = conn.execute("PRAGMA page_count").fetchone()[0]
+    ps = conn.execute("PRAGMA page_size").fetchone()[0]
+    return int(pc) * int(ps)
+
+
+def _db_cleanup(conn: sqlite3.Connection | None) -> None:
+    """Удаляет историю и кэш старше RETENTION_DAYS; если файл всё ещё больше
+    MAX_DB_MB — удаляет самые старые записи, пока он не уменьшится."""
+    if conn is None or not _DB_WRITABLE:
+        return
+    cutoff = time.time() - RETENTION_DAYS * 86400
+    try:
+        n_msg = conn.execute("DELETE FROM messages WHERE fetched_at < ?", (cutoff,)).rowcount
+        n_cache = conn.execute("DELETE FROM llm_cache WHERE created_at < ?", (cutoff,)).rowcount
+        conn.commit()
+        max_bytes = MAX_DB_MB * 1024 * 1024
+        if _db_size_bytes(conn) > max_bytes:
+            target = int(max_bytes * 0.85)
+            while _db_size_bytes(conn) > target:
+                rows = conn.execute(
+                    "SELECT channel, msg_id FROM messages ORDER BY fetched_at ASC LIMIT 500"
+                ).fetchall()
+                if rows:
+                    conn.executemany("DELETE FROM messages WHERE channel=? AND msg_id=?",
+                                     [(r[0], r[1]) for r in rows])
+                    conn.commit()
+                    continue
+                crow = conn.execute(
+                    "SELECT key FROM llm_cache ORDER BY created_at ASC LIMIT 500").fetchall()
+                if not crow:
+                    break
+                conn.executemany("DELETE FROM llm_cache WHERE key=?", [(r[0],) for r in crow])
+                conn.commit()
+            conn.execute("VACUUM")
+            _log(f"db cleanup: файл больше {MAX_DB_MB:g} МБ — старейшие записи удалены "
+                 f"(теперь {_db_size_bytes(conn) / 1048576:.1f} МБ)")
+        if n_msg or n_cache:
+            _log(f"db cleanup: удалено {n_msg} сообщ., {n_cache} записей кэша "
+                 f"(retention {RETENTION_DAYS:g} дн.)")
+    except sqlite3.Error as e:
+        _log(f"WARN: db cleanup не удался: {e}")
+
+
 def _reaction_count(msg) -> int:
     if not getattr(msg, "reactions", None) or not msg.reactions.results:
         return 0
@@ -271,7 +481,18 @@ def _dedupe(messages: list[dict]) -> tuple[list[dict], int]:
     return out, dropped
 
 
-async def fetch_channel(client, channel: str, since: datetime) -> dict:
+async def fetch_channel(client, channel: str | int, since: datetime, *,
+                        until: datetime | None = None, min_id: int = 0,
+                        max_messages: int | None = None) -> dict:
+    """Читает сообщения канала в окне [since, until].
+
+    min_id — watermark: берём только сообщения новее уже учтённых в дайджесте
+    (id в чате монотонно растут, поэтому по нему можно остановить итерацию).
+    max_messages — глобальный потолок на канал за прогон (по умолчанию
+    MAX_MESSAGES): при упоре берём последние (новейшие) сообщения и ставим
+    truncated=True.
+    """
+    cap = MAX_MESSAGES if max_messages is None else max_messages
     title = channel
     for attempt in range(FLOOD_WAIT_MAX_RETRIES + 1):
         try:
@@ -282,8 +503,11 @@ async def fetch_channel(client, channel: str, since: datetime) -> dict:
                 chat_link = chat_link.rsplit("/", 1)[0]
             raw = []
             media_only = 0
-            async for msg in client.iter_messages(entity, offset_date=datetime.now(timezone.utc)):
+            truncated = False
+            async for msg in client.iter_messages(entity, offset_date=until or datetime.now(timezone.utc)):
                 if msg.date < since:
+                    break
+                if min_id and msg.id <= min_id:
                     break
                 text = (msg.text or "").strip()
                 if not text:
@@ -292,6 +516,9 @@ async def fetch_channel(client, channel: str, since: datetime) -> dict:
                     continue
                 if is_filler(text):
                     continue
+                if cap and len(raw) >= cap:
+                    truncated = True
+                    break
                 raw.append({
                     "id": msg.id,
                     "date": msg.date.astimezone(MSK),
@@ -303,7 +530,8 @@ async def fetch_channel(client, channel: str, since: datetime) -> dict:
             messages, dupes = _dedupe(raw)
             messages.reverse()
             return {"channel": channel, "title": title, "chat_link": chat_link,
-                    "messages": messages, "media_only": media_only, "dupes": dupes}
+                    "messages": messages, "media_only": media_only, "dupes": dupes,
+                    "truncated": truncated}
         except FloodWaitError as e:
             wait = min(e.seconds, FLOOD_WAIT_MAX_SLEEP)
             if attempt >= FLOOD_WAIT_MAX_RETRIES:
@@ -385,15 +613,6 @@ def _approx_tokens(text: str) -> int:
     cyr = sum(1 for ch in text if "\u0400" <= ch <= "\u04ff")
     ratio = 3.2 if cyr > len(text) * 0.2 else 4.0
     return int(len(text) / ratio) + 1
-
-
-class BackendSkipped(Exception):
-    """Бэкенд неприменим к этому промпту (слишком большой для его лимита).
-
-    Это НЕ сбой: раньше такой пропуск считался падением, и после двух крупных
-    чанков подряд Groq/Ollama отключались до конца прогона — включая тихие
-    каналы, где они бы сработали.
-    """
 
 
 class BackendSkipped(Exception):
@@ -494,7 +713,16 @@ _BACKEND_FAILURES: dict[str, int] = {}
 MAX_CONSECUTIVE_FAILURES = 2
 
 
-def llm_chat(prompt: str) -> str:
+def llm_chat(prompt: str, *, use_cache: bool = True) -> str:
+    # Кэш по sha256(промпта): идентичный повторный запрос (повторный прогон,
+    # ручной пересбор) не стоит денег. Модель/бэкенд в ключ не входят: важен
+    # сам промпт, а не кто ответил.
+    conn = _db_connect() if use_cache else None
+    cached = _cache_get(conn, prompt) if conn is not None else None
+    if cached is not None:
+        _log(f"LLM cache hit ({len(prompt)} симв. промпта)")
+        return cached
+
     errors: list[str] = []
     backends: list[tuple[str, callable]] = []
     # 1) DeepSeek — основной бэкенд саммаризации.
@@ -515,6 +743,7 @@ def llm_chat(prompt: str) -> str:
             out = fn(prompt)
             _log(f"LLM ok: {name} (промпт {len(prompt)} симв., {time.monotonic() - started:.1f}s)")
             _BACKEND_FAILURES.pop(name, None)
+            _cache_put(conn, prompt, out)
             return out
         except BackendSkipped as e:
             # Неприменим к этому промпту — не сбой, счётчик не трогаем,
@@ -593,11 +822,11 @@ def _reaction_block(top_reacted: list[dict]) -> str:
 
 
 def summarize_chunk(title: str, chunk: list[dict], part_no: int, total_parts: int,
-                    clip_len: int, depth: int = 0) -> str:
+                    clip_len: int, depth: int = 0, period: str = "24 часа") -> str:
     text = _render(chunk, clip_len)
     prompt = (
         f"Это часть {part_no} из {total_parts} переписки Telegram-чата «{title}» "
-        f"за последние 24 часа (время московское, порядок хронологический).\n"
+        f"за последние {period} (время московское, порядок хронологический).\n"
         f"Кратко на русском языке перечисли:\n"
         f"- о каких темах/событиях шла речь в этой части;\n"
         f"- если участники пришли к какому-то мнению, выводу, решению или совету — укажи это отдельно.\n"
@@ -618,18 +847,19 @@ def summarize_chunk(title: str, chunk: list[dict], part_no: int, total_parts: in
         mid = len(chunk) // 2
         _log(f"«{title}»: чанк {part_no}/{total_parts} не прошёл — делю пополам "
              f"({len(chunk)} сообщений → {mid}+{len(chunk) - mid})")
-        left = summarize_chunk(title, chunk[:mid], part_no, total_parts, clip_len, depth + 1)
-        right = summarize_chunk(title, chunk[mid:], part_no, total_parts, clip_len, depth + 1)
+        left = summarize_chunk(title, chunk[:mid], part_no, total_parts, clip_len, depth + 1, period)
+        right = summarize_chunk(title, chunk[mid:], part_no, total_parts, clip_len, depth + 1, period)
         return f"{left}\n{right}"
 
 
-def synthesize_final(title: str, chunk_summaries: list[str], top_reacted: list[dict]) -> str:
+def synthesize_final(title: str, chunk_summaries: list[str], top_reacted: list[dict],
+                     period: str = "24 часа") -> str:
     joined = "\n\n".join(f"[Часть {i+1}]\n{s}" for i, s in enumerate(chunk_summaries))
     top_block = _reaction_block(top_reacted)
 
     prompt = (
         f"Ниже — тезисные саммари последовательных частей обсуждения в Telegram-чате «{title}» "
-        f"за последние 24 часа, а также список сообщений с наибольшим числом реакций.\n\n"
+        f"за последние {period}, а также список сообщений с наибольшим числом реакций.\n\n"
         f"На основе ВСЕГО материала сделай итоговый разбор на русском языке по структуре:\n\n"
         f"### Темы и события\n"
         f"3-6 предложений о главных темах и событиях дня (объедини повторяющиеся темы из разных частей).\n\n"
@@ -653,7 +883,8 @@ def synthesize_final(title: str, chunk_summaries: list[str], top_reacted: list[d
     return _sanitize_links(llm_chat(prompt), top_reacted)
 
 
-def summarize_stuff(title: str, messages: list[dict], top_reacted: list[dict]) -> str:
+def summarize_stuff(title: str, messages: list[dict], top_reacted: list[dict],
+                    period: str = "24 часа") -> str:
     """Один вызов LLM на весь чат целиком (без map-reduce) — используется,
     когда сообщения помещаются в один чанк: быстрее и меньше теряет
     связи между сообщениями, чем summarize_chunk+synthesize_final."""
@@ -661,7 +892,7 @@ def summarize_stuff(title: str, messages: list[dict], top_reacted: list[dict]) -
     top_block = _reaction_block(top_reacted)
 
     prompt = (
-        f"Ниже — переписка Telegram-чата «{title}» за последние 24 часа "
+        f"Ниже — переписка Telegram-чата «{title}» за последние {period} "
         f"(сообщения идут в хронологическом порядке), а также список сообщений "
         f"с наибольшим числом реакций.\n\n"
         f"На основе ВСЕГО материала сделай разбор на русском языке по структуре:\n\n"
@@ -688,9 +919,9 @@ def summarize_stuff(title: str, messages: list[dict], top_reacted: list[dict]) -
     return _sanitize_links(llm_chat(prompt), top_reacted)
 
 
-def summarize(title: str, messages: list[dict]) -> str:
+def summarize(title: str, messages: list[dict], period: str = "24 часа") -> str:
     if not messages:
-        return "Сообщений за последние 24 часа не было."
+        return f"Сообщений за последние {period} не было."
 
     top_reacted = sorted(
         (m for m in messages if m["reactions"] >= 3), key=lambda m: -m["reactions"]
@@ -701,7 +932,7 @@ def summarize(title: str, messages: list[dict]) -> str:
     # "stuff": весь чат влезает в один бюджетный чанк — один вызов LLM,
     # без потерь map-reduce на границах чанков.
     if total_chars <= CHUNK_CHAR_BUDGET:
-        return summarize_stuff(title, messages, top_reacted)
+        return summarize_stuff(title, messages, top_reacted, period)
 
     # Бюджет по СИМВОЛАМ, а не по числу сообщений: прежняя схема на шумном
     # канале (5 тыс./сутки) доходила до обрезки каждого сообщения в 80 символов
@@ -724,11 +955,11 @@ def summarize(title: str, messages: list[dict]) -> str:
     _log(f"map-reduce «{title}»: {len(messages)} сообщ. / {total_chars} симв. → "
          f"{total} чанк(ов) по ~{budget} симв.")
     chunk_summaries = [
-        summarize_chunk(title, chunk, i + 1, total, MAX_MSG_LEN)
+        summarize_chunk(title, chunk, i + 1, total, MAX_MSG_LEN, period=period)
         for i, chunk in enumerate(chunks)
     ]
 
-    return synthesize_final(title, chunk_summaries, top_reacted)
+    return synthesize_final(title, chunk_summaries, top_reacted, period)
 
 
 async def _connect_client(attempts: int = 2, pause: int = 45):
@@ -750,12 +981,84 @@ async def _connect_client(attempts: int = 2, pause: int = 45):
             await asyncio.sleep(pause)
 
 
-async def build_digest() -> list[str]:
+def _hours_text(hours: float) -> str:
+    """«24 ч» / «30 ч» — для строки метаданных секции."""
+    h = max(1, round(hours))
+    return f"{h} ч"
+
+
+def _period_text(hours: float) -> str:
+    """Формулировка периода для промпта: «24 часа» или «~30 ч»."""
+    h = max(1, round(hours))
+    return "24 часа" if h == 24 else f"~{h} ч"
+
+
+def _fmt_gap(hours: float) -> str:
+    return f"{hours / 24:.1f} дн." if hours >= 48 else f"{hours:.0f} ч."
+
+
+async def build_digest(*, channels: list | None = None,
+                       since: datetime | None = None,
+                       until: datetime | None = None,
+                       watermark: bool = True,
+                       persist: bool = True,
+                       cache: bool = True) -> list[str]:
     """Возвращает список секций (баннер + одна секция на канал), а не единую
     строку — Telegram ограничивает сообщение 4096 символами, и делать сплит
-    нужно по смысловым границам (см. split_into_messages), а не вслепую."""
-    channels = load_channels()
-    since = datetime.now(timezone.utc) - timedelta(hours=HOURS_BACK)
+    нужно по смысловым границам (см. split_into_messages), а не вслепую.
+
+    channels     — список каналов (по умолчанию channels.txt);
+    since/until  — ручной запрос окна (--since/--until/--hours): watermark не
+                   читается и не двигается, история не пишется;
+    watermark    — обычный cron-прогон: берём только msg.id новее сохранённого
+                   watermark по каналу; окно не шире MAX_WINDOW_HOURS, а после
+                   простоя в баннер добавляется предупреждение о пропуске;
+    persist      — писать ли watermark/историю (False = dry-run/ручной запрос);
+    cache        — писать ли кэш ответов LLM (False = полностью read-only).
+    """
+    global _DB_WRITABLE
+    channels = list(channels) if channels is not None else load_channels()
+    until = until or datetime.now(timezone.utc)
+    manual = since is not None
+    use_watermark = watermark and not manual
+    persist = persist and not manual
+
+    prev_writable = _DB_WRITABLE
+    _DB_WRITABLE = persist or cache
+    try:
+        return await _build_digest(channels, since, until, manual, use_watermark, persist)
+    finally:
+        _DB_WRITABLE = prev_writable
+
+
+async def _build_digest(channels: list, since: datetime | None, until: datetime,
+                        manual: bool, use_watermark: bool, persist: bool) -> list[str]:
+    conn = _db_connect()
+    if conn is not None and _DB_WRITABLE:
+        _db_cleanup(conn)
+
+    now_ts = time.time()
+    hard_since = datetime.fromtimestamp(now_ts - MAX_WINDOW_HOURS * 3600, timezone.utc)
+    plans = []
+    gap_runs: list[float] = []
+    for ch in channels:
+        st = _state_get(conn, ch) if use_watermark else None
+        min_id = int(st["last_msg_id"] or 0) if st else 0
+        last_run = st.get("last_run_at") if st else None
+        if last_run and (now_ts - float(last_run)) / 3600 > GAP_WARN_HOURS:
+            gap_runs.append(float(last_run))
+        if manual:
+            ch_since = since
+            win_h = max((until - since).total_seconds() / 3600, 0.01)
+        elif min_id:
+            # Watermark есть: точную отсечку делает min_id; since — только
+            # потолок окна, чтобы после простоя не тянуть неделю сообщений.
+            ch_since = hard_since
+            win_h = MAX_WINDOW_HOURS
+        else:
+            ch_since = datetime.fromtimestamp(now_ts - HOURS_BACK * 3600, timezone.utc)
+            win_h = HOURS_BACK
+        plans.append({"ch": ch, "since": ch_since, "min_id": min_id, "win_h": win_h})
 
     lock_fd, lock_timeout = acquire_session_lock()
     if lock_timeout:
@@ -764,16 +1067,39 @@ async def build_digest() -> list[str]:
         client = await _connect_client()
         try:
             results = []
-            for ch in channels:
-                data = await fetch_channel(client, ch, since)
+            for p in plans:
+                data = await fetch_channel(client, p["ch"], p["since"], until=until,
+                                           min_id=p["min_id"])
+                data["win_h"] = p["win_h"]
                 results.append(data)
         finally:
             await client.disconnect()
     finally:
         release_session_lock(lock_fd)
 
-    date_str = datetime.now(MSK).strftime("%d.%m.%Y")
-    sections = [f"📋 **Telegram-дайджест за {date_str}**"]
+    if persist:
+        for r in results:
+            if not r.get("error"):
+                _messages_store(conn, r["channel"], r["messages"])
+
+    if manual:
+        s_msk, u_msk = since.astimezone(MSK), until.astimezone(MSK)
+        if s_msk.date() == u_msk.date():
+            label = f"{u_msk:%d.%m.%Y}"
+        else:
+            label = f"{s_msk:%d.%m}–{u_msk:%d.%m.%Y}"
+        sections = [f"📋 **Telegram-дайджест за {label}**"]
+    else:
+        sections = [f"📋 **Telegram-дайджест за {until.astimezone(MSK):%d.%m.%Y}**"]
+
+    if gap_runs:
+        first = datetime.fromtimestamp(min(gap_runs), timezone.utc).astimezone(MSK)
+        gap_h = (now_ts - min(gap_runs)) / 3600
+        sections.append(
+            f"⚠️ Дайджест не запускался с {first:%d.%m %H:%M} ({_fmt_gap(gap_h)}). "
+            f"Показан только последний период (окно до {MAX_WINDOW_HOURS:g} ч); "
+            f"пропущенное можно запросить вручную: "
+            f"`fetch_digest.py --since {first:%Y-%m-%d}`")
 
     for r in results:
         ch_label = f"@{r['channel']}" if isinstance(r["channel"], str) else f"id{r['channel']}"
@@ -785,21 +1111,36 @@ async def build_digest() -> list[str]:
             part.append(f"⚠️ Ошибка: {r['error']}")
         else:
             count = len(r["messages"])
+            win_h = r.get("win_h") or HOURS_BACK
             extras = []
+            if r.get("truncated"):
+                extras.append(f"взяты последние {count} — лимит {MAX_MESSAGES} на канал")
             if r.get("media_only"):
                 extras.append(f"{r['media_only']} медиа без текста")
             if r.get("dupes"):
                 extras.append(f"повторов убрано: {r['dupes']}")
-            meta = f"*{count} сообщений за 24 ч*"
+            meta = f"*{count} сообщений за {_hours_text(win_h)}*"
             if extras:
                 meta += " · " + " · ".join(extras)
             part.append(meta + "\n")
             try:
-                summary = summarize(r["title"], r["messages"])
+                summary = summarize(r["title"], r["messages"], _period_text(win_h))
             except Exception as e:
                 summary = f"⚠️ Не удалось построить саммари: {e}"
             part.append(summary)
         sections.append("\n".join(part))
+
+    if persist and use_watermark:
+        for r in results:
+            if r.get("error"):
+                continue
+            msgs = r["messages"]
+            if msgs:
+                newest = max(msgs, key=lambda m: m["id"])
+                _state_mark_run(conn, r["channel"], last_msg_id=int(newest["id"]),
+                                last_msg_date=newest["date"].timestamp())
+            else:
+                _state_mark_run(conn, r["channel"])
 
     return sections
 
@@ -850,16 +1191,74 @@ def split_into_messages(sections: list[str], max_len: int = TELEGRAM_MAX_LEN) ->
     return messages
 
 
-async def main():
+def _parse_when(raw: str, *, end_of_day: bool = False) -> datetime:
+    """Дата/время из CLI (местное, Europe/Moscow) → aware UTC datetime.
+    Принимает 2026-12-25, 25.12.2026, 2026-12-25 10:30, ISO с таймзоной."""
+    raw = raw.strip()
+    for fmt in ("%Y-%m-%d", "%d.%m.%Y"):
+        try:
+            d = datetime.strptime(raw, fmt)
+            if end_of_day:
+                d = d.replace(hour=23, minute=59, second=59)
+            return d.replace(tzinfo=MSK).astimezone(timezone.utc)
+        except ValueError:
+            pass
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        raise SystemExit(f"Не понимаю дату/время: {raw!r} (пример: 2026-12-25 или '2026-12-25 10:30')")
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=MSK)
+    return dt.astimezone(timezone.utc)
+
+
+def _parse_channels_arg(raw: str) -> list[str | int]:
+    out: list[str | int] = []
+    for part in raw.split(","):
+        p = part.strip()
+        if not p:
+            continue
+        out.append(int(p) if p.lstrip("-").isdigit() else p.lstrip("@"))
+    return out
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Telegram-дайджест: собирает сообщения каналов и печатает дайджест в stdout. "
+                    "Без аргументов — обычный cron-прогон с watermark; --since/--until/--hours — "
+                    "ручной запрос без сдвига watermark и без записи в БД.")
+    p.add_argument("--since", metavar="DATE", help="начало окна (2026-12-25 или '2026-12-25 10:30', МСК)")
+    p.add_argument("--until", metavar="DATE", help="конец окна; дата без времени = до конца суток")
+    p.add_argument("--hours", type=float, metavar="N", help="окно: последние N часов (вместо --since)")
+    p.add_argument("--channels", metavar="LIST", help="каналы через запятую (вместо channels.txt)")
+    p.add_argument("--dry-run", action="store_true",
+                   help="собрать и напечатать, ничего не писать в БД (watermark не двигается)")
+    return p
+
+
+async def main(argv: list[str] | None = None):
     # Скрипт — pre-run script cron-джоба Hermes (deliver: inbox,telegram).
     # В stdout — ТОЛЬКО текст дайджеста: его забирает cron и доставляет
     # (в Telegram и в новую сессию Inbox). Логи идут в stderr/файл.
     # Top-level safety net: если что-то упало (Telethon down, channels.txt
     # missing, ...), печатаем *что-то* — пустой stdout cron трактует как
     # «нечего сообщать» и молча пропускает запуск.
+    args = _build_arg_parser().parse_args(sys.argv[1:] if argv is None else argv)
     try:
-        sections = await build_digest()
+        since = _parse_when(args.since) if args.since else None
+        until = _parse_when(args.until, end_of_day=True) if args.until else None
+        if args.hours is not None:
+            if since is not None:
+                raise SystemExit("--hours нельзя использовать вместе с --since")
+            since = datetime.now(timezone.utc) - timedelta(hours=args.hours)
+        if until is not None and since is None:
+            since = until - timedelta(hours=HOURS_BACK)
+        channels = _parse_channels_arg(args.channels) if args.channels else None
+        sections = await build_digest(channels=channels, since=since, until=until,
+                                      persist=not args.dry_run, cache=not args.dry_run)
         text = "\n\n".join(s.rstrip() for s in sections)
+    except SystemExit:
+        raise
     except Exception as e:
         date_str = datetime.now(MSK).strftime("%d.%m.%Y")
         text = (
