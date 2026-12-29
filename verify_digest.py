@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import importlib.util
 import io
+import os
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -25,8 +26,8 @@ spec = importlib.util.spec_from_file_location("fd", str(HERE / "fetch_digest.py"
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 
-print("[1] DEEPSEEK_API_KEY:", "OK" if m.os.environ.get("DEEPSEEK_API_KEY") else "НЕ ЗАГРУЖЕН")
-print("[1] GROQ_API_KEY:", "OK" if m.os.environ.get("GROQ_API_KEY") else "не задан")
+print("[1] DEEPSEEK_API_KEY:", "OK" if os.environ.get("DEEPSEEK_API_KEY") else "НЕ ЗАГРУЖЕН")
+print("[1] GROQ_API_KEY:", "OK" if os.environ.get("GROQ_API_KEY") else "не задан")
 
 print("[2] llm_chat ->", m.llm_chat(
     "Ответь строго по-русски одним коротким предложением: что такое e-ink?", use_cache=False)[:200])
@@ -44,8 +45,10 @@ try:
         asyncio.run(m.main(argv=[]))
 finally:
     m.build_digest = real_build
-assert out.getvalue() == "📋 **Баннер**\n\n## Канал\n*1 сообщение за 24 ч*\n\n### Тема\nТекст.\n", repr(out.getvalue())
-assert "тестовая строка лога" in err.getvalue(), "лог не ушёл в stderr"
+if out.getvalue() != "📋 **Баннер**\n\n## Канал\n*1 сообщение за 24 ч*\n\n### Тема\nТекст.\n":
+    raise SystemExit(f"FAIL: stdout контракт нарушен: {out.getvalue()!r}")
+if "тестовая строка лога" not in err.getvalue():
+    raise SystemExit("FAIL: лог не ушёл в stderr")
 print("[3] stdout/stderr контракт: OK")
 
 # [4] end-to-end без записи в БД: 1–2 тихих канала, ручное окно 24 ч, watermark не трогаем
