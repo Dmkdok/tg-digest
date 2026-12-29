@@ -261,6 +261,25 @@ CREATE TABLE IF NOT EXISTS llm_cache (
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS llm_cache_created_idx ON llm_cache(created_at);
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+    text, channel, author,
+    content='messages', content_rowid='rowid',
+    tokenize='unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts(rowid, text, channel, author)
+    VALUES (new.rowid, new.text, new.channel, new.author);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, text, channel, author)
+    VALUES ('delete', old.rowid, old.text, old.channel, old.author);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, text, channel, author)
+    VALUES ('delete', old.rowid, old.text, old.channel, old.author);
+    INSERT INTO messages_fts(rowid, text, channel, author)
+    VALUES (new.rowid, new.text, new.channel, new.author);
+END;
 """
 
 
@@ -280,8 +299,15 @@ def _db_connect() -> sqlite3.Connection | None:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA synchronous=NORMAL")
         if _DB_WRITABLE:
+            had_fts = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages_fts'"
+            ).fetchone() is not None
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(DB_SCHEMA)
+            if not had_fts and conn.execute("SELECT count(*) FROM messages").fetchone()[0]:
+                # База старше FTS-индекса: наполняем индекс по уже сохранённой истории.
+                conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
+                conn.commit()
         _DB_CONN = conn
         return conn
     except Exception as e:
@@ -330,10 +356,15 @@ def _messages_store(conn: sqlite3.Connection | None, channel: str | int,
     if conn is None or not _DB_WRITABLE or not messages:
         return
     fetched_at = time.time()
+    # UPSERT, а не INSERT OR REPLACE: REPLACE удаляет строку в обход DELETE-триггера,
+    # и FTS-индекс разошёлся бы с таблицей (UPDATE-триггер держит их синхронно).
     conn.executemany(
-        "INSERT OR REPLACE INTO messages "
+        "INSERT INTO messages "
         "(channel, msg_id, date, author, text, link, reactions, fetched_at) "
-        "VALUES (?,?,?,?,?,?,?,?)",
+        "VALUES (?,?,?,?,?,?,?,?) "
+        "ON CONFLICT(channel, msg_id) DO UPDATE SET "
+        "date=excluded.date, author=excluded.author, text=excluded.text, "
+        "link=excluded.link, reactions=excluded.reactions, fetched_at=excluded.fetched_at",
         [(str(channel), int(m["id"]), m["date"].timestamp(), m.get("author") or "",
           m.get("text") or "", m.get("link"), int(m.get("reactions") or 0), fetched_at)
          for m in messages])
@@ -413,6 +444,91 @@ def _db_cleanup(conn: sqlite3.Connection | None) -> None:
                  f"(retention {RETENTION_DAYS:g} дн.)")
     except sqlite3.Error as e:
         _log(f"WARN: db cleanup не удался: {e}")
+
+
+# ── Поиск по истории (FTS5) ──────────────────────────────────────────────────
+_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)     # буквы/цифры, без подчёркивания
+
+
+def _fts_query(raw: str) -> str:
+    """Запрос → FTS5 MATCH: каждое слово как префикс («лыж*» ловит «лыжи/лыжах»),
+    слова объединяются по AND. В синтаксис FTS попадают только \\w-токены, так
+    что произвольный ввод не может сломать или подменить запрос."""
+    toks = _WORD_RE.findall((raw or "").lower())
+    return " AND ".join(f'"{t}"*' for t in toks) if toks else ""
+
+
+def search_history(query: str, *, channels: list | None = None,
+                   days: float | None = None, limit: int = 15) -> list[dict]:
+    """Поиск по сохранённой истории сообщений (FTS5, без LLM и без Telegram).
+    Запрос — набор префиксов через AND: «лыжи поход» найдёт сообщение со словами
+    на «лыжи…» и «поход…». Возвращает список dict (channel, msg_id, date,
+    author, text, snippet, link, reactions), новые сверху. Read-only: база не
+    создаётся и не меняется."""
+    global _DB_WRITABLE
+    prev_writable = _DB_WRITABLE
+    try:
+        _DB_WRITABLE = False
+        conn = _db_connect()
+        if conn is None:
+            return []
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages_fts'"
+        ).fetchone() is None:
+            # База старше FTS-индекса: один раз доиндексируем историю и ищем.
+            _DB_WRITABLE = True
+            try:
+                conn.executescript(DB_SCHEMA)
+                conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
+                conn.commit()
+            except sqlite3.Error as e:
+                _log(f"WARN: FTS-индекс не создан: {e}")
+            finally:
+                _DB_WRITABLE = False
+        q = _fts_query(query)
+        if not q:
+            return []
+        sql = ("SELECT m.channel, m.msg_id, m.date, m.author, m.text, m.link, m.reactions, "
+               "snippet(messages_fts, 0, '**', '**', '…', 28) AS snippet "
+               "FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid "
+               "WHERE messages_fts MATCH ?")
+        params: list = [q]
+        if channels:
+            placeholders = ",".join("?" for _ in channels)
+            sql += f" AND m.channel IN ({placeholders})"
+            params += [str(c) for c in channels]
+        if days:
+            sql += " AND m.date >= ?"
+            params.append(time.time() - float(days) * 86400)
+        sql += " ORDER BY m.date DESC LIMIT ?"
+        params.append(max(1, int(limit)))
+        try:
+            rows = conn.execute(sql, params).fetchall()
+        except sqlite3.Error as e:
+            _log(f"WARN: поиск не удался ({e})")
+            return []
+        return [dict(r) for r in rows]
+    finally:
+        _DB_WRITABLE = prev_writable
+
+
+def format_search_results(query: str, results: list[dict], *,
+                          days: float | None = None) -> str:
+    """Текст для CLI --search: строка-заголовок и карточки с фрагментами."""
+    tail = f" за последние {days:g} дн." if days else ""
+    if not results:
+        return (f"🔎 Поиск «{query}»{tail}: ничего не найдено. "
+                f"История хранится {RETENTION_DAYS:g} дн.; попробуй короче слово или другую форму.")
+    lines = [f"🔎 Поиск «{query}»{tail}: найдено {len(results)} (новые сверху)"]
+    for i, r in enumerate(results, 1):
+        dt = datetime.fromtimestamp(float(r["date"] or 0), timezone.utc).astimezone(MSK)
+        who = f"{r['author']}: " if r.get("author") else ""
+        ch = str(r["channel"])
+        chan = f"id{ch}" if ch.lstrip("-").isdigit() else f"@{ch}"
+        snip = (r.get("snippet") or r.get("text") or "").replace("\n", " ").strip()
+        link = f"\n   {r['link']}" if r.get("link") else ""
+        lines.append(f"{i}. [{dt:%d.%m %H:%M}] {chan} · {who}{snip}{link}")
+    return "\n".join(lines)
 
 
 def _reaction_count(msg) -> int:
@@ -1230,9 +1346,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--since", metavar="DATE", help="начало окна (2026-12-25 или '2026-12-25 10:30', МСК)")
     p.add_argument("--until", metavar="DATE", help="конец окна; дата без времени = до конца суток")
     p.add_argument("--hours", type=float, metavar="N", help="окно: последние N часов (вместо --since)")
-    p.add_argument("--channels", metavar="LIST", help="каналы через запятую (вместо channels.txt)")
+    p.add_argument("--channels", metavar="LIST", help="каналы через запятую (вместо channels.txt; для --search — фильтр)")
     p.add_argument("--dry-run", action="store_true",
                    help="собрать и напечатать, ничего не писать в БД (watermark не двигается)")
+    p.add_argument("--search", metavar="QUERY",
+                   help="поиск по сохранённой истории сообщений (FTS5, без LLM и Telegram)")
+    p.add_argument("--days", type=float, metavar="N", help="для --search: ограничить последние N дней")
+    p.add_argument("--limit", type=int, default=15, metavar="N",
+                   help="для --search: сколько результатов вывести (по умолчанию 15)")
     return p
 
 
@@ -1244,6 +1365,12 @@ async def main(argv: list[str] | None = None):
     # missing, ...), печатаем *что-то* — пустой stdout cron трактует как
     # «нечего сообщать» и молча пропускает запуск.
     args = _build_arg_parser().parse_args(sys.argv[1:] if argv is None else argv)
+    if args.search is not None:
+        ch_filter = _parse_channels_arg(args.channels) if args.channels else None
+        results = search_history(args.search, channels=ch_filter, days=args.days,
+                                 limit=args.limit)
+        print(format_search_results(args.search, results, days=args.days), flush=True)
+        return
     try:
         since = _parse_when(args.since) if args.since else None
         until = _parse_when(args.until, end_of_day=True) if args.until else None
