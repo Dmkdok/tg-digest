@@ -10,6 +10,9 @@ channels.txt
 # Временные файлы скрипта
 .tmp_query.txt
 
+# Лог LLM-вызовов (создаётся при каждом запуске)
+digest_llm.log
+
 # Python
 __pycache__/
 *.pyc
