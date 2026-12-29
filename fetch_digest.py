@@ -322,12 +322,12 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     ).fetchone() is not None
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(DB_SCHEMA)
-    if conn.execute("SELECT count(*) FROM messages").fetchone()[0]:
+    if conn.execute("SELECT 1 FROM messages LIMIT 1").fetchone():
         try:
-            n_indexed = conn.execute("SELECT count(*) FROM messages_fts_docsize").fetchone()[0]
+            indexed = conn.execute("SELECT 1 FROM messages_fts_docsize LIMIT 1").fetchone() is not None
         except sqlite3.Error:
-            n_indexed = 0
-        if not had_fts or n_indexed == 0:
+            indexed = False
+        if not had_fts or not indexed:
             conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
             conn.commit()
 
@@ -371,11 +371,17 @@ def _db_connect() -> sqlite3.Connection | None:
 
 
 def _state_get(conn: sqlite3.Connection | None, channel: str | int) -> dict | None:
+    """Чтение watermark: ошибка БД не должна ронять сборку дайджеста —
+    предупреждаем и работаем как без состояния (окно DIGEST_HOURS_BACK)."""
     if conn is None:
         return None
-    row = conn.execute(
-        "SELECT last_msg_id, last_run_at FROM state WHERE channel=?",
-        (str(channel),)).fetchone()
+    try:
+        row = conn.execute(
+            "SELECT last_msg_id, last_run_at FROM state WHERE channel=?",
+            (str(channel),)).fetchone()
+    except sqlite3.Error as e:
+        _log(f"WARN: state не прочитан для {channel}: {e}")
+        return None
     return dict(row) if row is not None else None
 
 
@@ -421,6 +427,12 @@ def _messages_store(conn: sqlite3.Connection | None, channel: str | int,
              for m in messages])
         conn.commit()
     except sqlite3.Error as e:
+        # откат, чтобы частично выполненный executemany не закоммитила
+        # следующая запись (state/кэш)
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
         _log(f"WARN: история не записана для {channel}: {e}")
 
 
@@ -501,6 +513,10 @@ def _db_cleanup(conn: sqlite3.Connection | None) -> None:
                 conn.executemany("DELETE FROM llm_cache WHERE key=?", [(r[0],) for r in crow])
                 conn.commit()
             conn.execute("VACUUM")
+            # VACUUM не запускает триггеры и на legacy-БД (PK по channel,msg_id
+            # без INTEGER PRIMARY KEY) вправе перенумеровать rowid — пересобираем
+            # FTS-индекс из таблицы, чтобы поиск не разошёлся с историей
+            conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
             _log(f"db cleanup: файл больше {MAX_DB_MB:g} МБ — старейшие записи удалены "
                  f"(теперь {_db_size_bytes(conn) / 1048576:.1f} МБ)")
         if n_msg or n_cache:
@@ -967,7 +983,7 @@ _EXCUSE_RE = re.compile(
 
 def _sanitize_links(text: str, allowed: set[str]) -> str:
     """Оставляет только ссылки, реально бывшие в промпте (ссылки из списка
-    топ-реакций, ссылки из тел сообщений и ссылка на канал).
+    топ-реакций и ссылки из тел сообщений).
 
     Наблюдалось: у сообщения не было ссылки, и модель дорисовала заглушку
     `https://t.me/c/0000000000/0` с оговоркой «ссылка в списке отсутствует».
@@ -1447,7 +1463,7 @@ async def main(argv: list[str] | None = None):
         try:
             ch_filter = _parse_channels_arg(args.channels) if args.channels else None
             results = search_history(args.search, channels=ch_filter, days=args.days,
-                                     limit=args.limit or 15)
+                                     limit=args.limit if args.limit is not None else 15)
             print(format_search_results(args.search, results, days=args.days), flush=True)
         except Exception as e:
             print(f"🔎 Поиск не удался: {e}", flush=True)
