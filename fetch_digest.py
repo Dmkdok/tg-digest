@@ -43,6 +43,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 from telethon import TelegramClient, utils
 from telethon.errors import FloodWaitError
@@ -93,7 +94,6 @@ HOURS_BACK    = int(os.environ.get("DIGEST_HOURS_BACK", "24"))
 # неделю) дайджест не вываливает всё пропущенное, а берёт только последний
 # период и предупреждает об пропуске (см. build_digest).
 MAX_WINDOW_HOURS = float(os.environ.get("DIGEST_MAX_WINDOW_HOURS", "30"))
-GAP_WARN_HOURS   = float(os.environ.get("DIGEST_GAP_WARN_HOURS", "36"))
 # Потолок сообщений на канал за прогон: один глобальный лимит, без настройки
 # по каналам. Заведомо выше обычного шумного чата (500 — как у Telebrief);
 # если упёрлись — берём последние N, в шапке секции это видно.
@@ -260,6 +260,7 @@ CREATE TABLE IF NOT EXISTS state (
     last_run_at   REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS messages (
+    id         INTEGER PRIMARY KEY,
     channel    TEXT NOT NULL,
     msg_id     INTEGER NOT NULL,
     date       REAL,
@@ -268,7 +269,7 @@ CREATE TABLE IF NOT EXISTS messages (
     link       TEXT,
     reactions  INTEGER,
     fetched_at REAL NOT NULL,
-    PRIMARY KEY (channel, msg_id)
+    UNIQUE (channel, msg_id)
 );
 CREATE INDEX IF NOT EXISTS messages_fetched_idx ON messages(fetched_at);
 CREATE INDEX IF NOT EXISTS messages_date_idx ON messages(date);
@@ -314,16 +315,21 @@ def _db_mode(writable: bool):
 
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:
-    """Идемпотентно: WAL + таблицы/индексы/триггеры; если база старше
-    FTS-индекса — наполняет его по уже сохранённой истории."""
+    """Идемпотентно: WAL + таблицы/индексы/триггеры; если FTS-индекса нет или
+    он пуст при непустой истории (обрыв между DDL и rebuild) — наполняет его."""
     had_fts = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages_fts'"
     ).fetchone() is not None
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(DB_SCHEMA)
-    if not had_fts and conn.execute("SELECT count(*) FROM messages").fetchone()[0]:
-        conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
-        conn.commit()
+    if conn.execute("SELECT count(*) FROM messages").fetchone()[0]:
+        try:
+            n_indexed = conn.execute("SELECT count(*) FROM messages_fts_docsize").fetchone()[0]
+        except sqlite3.Error:
+            n_indexed = 0
+        if not had_fts or n_indexed == 0:
+            conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
+            conn.commit()
 
 
 def _db_connect() -> sqlite3.Connection | None:
@@ -346,7 +352,7 @@ def _db_connect() -> sqlite3.Connection | None:
         else:
             if not STATE_DB.exists():
                 return None
-            conn = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True, timeout=30)
+            conn = sqlite3.connect(f"file:{quote(str(STATE_DB))}?mode=ro", uri=True, timeout=30)
             conn.row_factory = sqlite3.Row
         _DB_CONNS[_DB_WRITABLE] = conn
         return conn
@@ -374,18 +380,25 @@ def _state_get(conn: sqlite3.Connection | None, channel: str | int) -> dict | No
 
 
 def _state_mark_run(conn: sqlite3.Connection | None, channel: str | int, *,
-                    last_msg_id: int | None = None) -> None:
-    """Отмечает прогон канала: last_run_at всегда, watermark — только если
-    передан msg.id (UPSERT: MAX сохраняет больший из старых и новых)."""
+                    last_msg_id: int | None = None,
+                    run_at: float | None = None) -> None:
+    """Отмечает успешный прогон канала: last_run_at = момент снимка данных
+    (until), а не конец работы (иначе сообщения, пришедшие пока шёл LLM,
+    выпадут из следующего окна); watermark — только если передан msg.id
+    (UPSERT: MAX сохраняет больший из старых и новых)."""
     if conn is None or not _DB_WRITABLE:
         return
-    conn.execute(
-        "INSERT INTO state (channel, last_msg_id, last_run_at) VALUES (?,?,?) "
-        "ON CONFLICT(channel) DO UPDATE SET "
-        "last_msg_id=MAX(state.last_msg_id, excluded.last_msg_id), "
-        "last_run_at=excluded.last_run_at",
-        (str(channel), int(last_msg_id or 0), time.time()))
-    conn.commit()
+    try:
+        conn.execute(
+            "INSERT INTO state (channel, last_msg_id, last_run_at) VALUES (?,?,?) "
+            "ON CONFLICT(channel) DO UPDATE SET "
+            "last_msg_id=MAX(state.last_msg_id, excluded.last_msg_id), "
+            "last_run_at=excluded.last_run_at",
+            (str(channel), int(last_msg_id or 0),
+             time.time() if run_at is None else float(run_at)))
+        conn.commit()
+    except sqlite3.Error as e:
+        _log(f"WARN: state не записан для {channel}: {e}")
 
 
 def _messages_store(conn: sqlite3.Connection | None, channel: str | int,
@@ -395,17 +408,20 @@ def _messages_store(conn: sqlite3.Connection | None, channel: str | int,
     fetched_at = time.time()
     # UPSERT, а не INSERT OR REPLACE: REPLACE удаляет строку в обход DELETE-триггера,
     # и FTS-индекс разошёлся бы с таблицей (UPDATE-триггер держит их синхронно).
-    conn.executemany(
-        "INSERT INTO messages "
-        "(channel, msg_id, date, author, text, link, reactions, fetched_at) "
-        "VALUES (?,?,?,?,?,?,?,?) "
-        "ON CONFLICT(channel, msg_id) DO UPDATE SET "
-        "date=excluded.date, author=excluded.author, text=excluded.text, "
-        "link=excluded.link, reactions=excluded.reactions, fetched_at=excluded.fetched_at",
-        [(str(channel), int(m["id"]), m["date"].timestamp(), m.get("author") or "",
-          m.get("text") or "", m.get("link"), int(m.get("reactions") or 0), fetched_at)
-         for m in messages])
-    conn.commit()
+    try:
+        conn.executemany(
+            "INSERT INTO messages "
+            "(channel, msg_id, date, author, text, link, reactions, fetched_at) "
+            "VALUES (?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(channel, msg_id) DO UPDATE SET "
+            "date=excluded.date, author=excluded.author, text=excluded.text, "
+            "link=excluded.link, reactions=excluded.reactions, fetched_at=excluded.fetched_at",
+            [(str(channel), int(m["id"]), m["date"].timestamp(), m.get("author") or "",
+              m.get("text") or "", m.get("link"), int(m.get("reactions") or 0), fetched_at)
+             for m in messages])
+        conn.commit()
+    except sqlite3.Error as e:
+        _log(f"WARN: история не записана для {channel}: {e}")
 
 
 def _cache_key(prompt: str) -> str:
@@ -520,30 +536,30 @@ def search_history(query: str, *, channels: list | None = None,
         conn = _db_connect()
         if conn is None:
             return []
-        if conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages_fts'"
-        ).fetchone() is None:
-            # База старше FTS-индекса: один раз доиндексируем (writable-подключение
-            # само создаст схему и сделает rebuild) и продолжаем на новом соединении.
-            with _db_mode(True):
-                conn = _db_connect()
-            if conn is None:
-                return []
-        sql = ("SELECT m.channel, m.msg_id, m.date, m.author, m.text, m.link, m.reactions, "
-               "snippet(messages_fts, 0, '**', '**', '…', 28) AS snippet "
-               "FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid "
-               "WHERE messages_fts MATCH ?")
-        params: list = [q]
-        if channels:
-            placeholders = ",".join("?" for _ in channels)
-            sql += f" AND m.channel IN ({placeholders})"
-            params += [str(c) for c in channels]
-        if days:
-            sql += " AND m.date >= ?"
-            params.append(time.time() - float(days) * 86400)
-        sql += " ORDER BY m.date DESC LIMIT ?"
-        params.append(max(1, int(limit)))
         try:
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages_fts'"
+            ).fetchone() is None:
+                # База старше FTS-индекса: один раз доиндексируем (writable-подключение
+                # само создаст схему и сделает rebuild) и продолжаем на новом соединении.
+                with _db_mode(True):
+                    conn = _db_connect()
+                if conn is None:
+                    return []
+            sql = ("SELECT m.channel, m.msg_id, m.date, m.author, m.text, m.link, m.reactions, "
+                   "snippet(messages_fts, 0, '**', '**', '…', 28) AS snippet "
+                   "FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid "
+                   "WHERE messages_fts MATCH ?")
+            params: list = [q]
+            if channels:
+                placeholders = ",".join("?" for _ in channels)
+                sql += f" AND m.channel IN ({placeholders})"
+                params += [str(c) for c in channels]
+            if days:
+                sql += " AND m.date >= ?"
+                params.append(time.time() - float(days) * 86400)
+            sql += " ORDER BY m.date DESC LIMIT ?"
+            params.append(max(1, int(limit)))
             rows = conn.execute(sql, params).fetchall()
         except sqlite3.Error as e:
             _log(f"WARN: поиск не удался ({e})")
@@ -949,16 +965,15 @@ _EXCUSE_RE = re.compile(
 )
 
 
-def _sanitize_links(text: str, top_reacted: list[dict]) -> str:
-    """Оставляет только ссылки, реально переданные в промпте.
+def _sanitize_links(text: str, allowed: set[str]) -> str:
+    """Оставляет только ссылки, реально бывшие в промпте (ссылки из списка
+    топ-реакций, ссылки из тел сообщений и ссылка на канал).
 
     Наблюдалось: у сообщения не было ссылки, и модель дорисовала заглушку
     `https://t.me/c/0000000000/0` с оговоркой «ссылка в списке отсутствует».
     Пользователю нужна либо настоящая ссылка, либо ничего — поэтому чужие
     t.me-адреса вырезаем, а оговорки про отсутствие ссылки убираем.
     """
-    allowed = {(m.get("link") or "").rstrip(".,;:") for m in top_reacted if m.get("link")}
-
     def repl(match):
         raw = match.group(0)
         url = raw.rstrip(".,;:")
@@ -1086,6 +1101,16 @@ def summarize_stuff(title: str, messages: list[dict], top_reacted: list[dict],
     return llm_chat(prompt)
 
 
+def _allowed_links(messages: list[dict], top_reacted: list[dict]) -> set[str]:
+    """Ссылки, реально присутствующие в промпте: из списка топ-реакций и из
+    текстов сообщений — вырезать их из ответа модели нельзя, это не выдумка."""
+    allowed = {(m.get("link") or "").rstrip(".,;:") for m in top_reacted if m.get("link")}
+    for m in messages:
+        for url in _TME_RE.findall(m.get("text") or ""):
+            allowed.add(url.rstrip(".,;:"))
+    return allowed
+
+
 def summarize(title: str, messages: list[dict], period: str = "24 часа") -> str:
     if not messages:
         return f"Сообщений за последние {period} не было."
@@ -1093,13 +1118,14 @@ def summarize(title: str, messages: list[dict], period: str = "24 часа") -> 
     top_reacted = sorted(
         (m for m in messages if m["reactions"] >= 3), key=lambda m: -m["reactions"]
     )[:TOP_REACTED_N]
+    allowed = _allowed_links(messages, top_reacted)
 
     total_chars = sum(len(m["text"]) for m in messages)
 
     # "stuff": весь чат влезает в один бюджетный чанк — один вызов LLM,
     # без потерь map-reduce на границах чанков.
     if total_chars <= CHUNK_CHAR_BUDGET:
-        return _sanitize_links(summarize_stuff(title, messages, top_reacted, period), top_reacted)
+        return _sanitize_links(summarize_stuff(title, messages, top_reacted, period), allowed)
 
     # Бюджет по СИМВОЛАМ, а не по числу сообщений: прежняя схема на шумном
     # канале (5 тыс./сутки) доходила до обрезки каждого сообщения в 80 символов
@@ -1127,7 +1153,7 @@ def summarize(title: str, messages: list[dict], period: str = "24 часа") -> 
     ]
 
     return _sanitize_links(synthesize_final(title, chunk_summaries, top_reacted, period),
-                            top_reacted)
+                            allowed)
 
 
 async def _connect_client(attempts: int = 2, pause: int = 45):
@@ -1150,13 +1176,16 @@ async def _connect_client(attempts: int = 2, pause: int = 45):
 
 
 def _hours_text(hours: float) -> str:
-    """«24 ч» / «30 ч» — для строки метаданных секции."""
-    h = max(1, round(hours))
-    return f"{h} ч"
+    """«24 ч» / «30 ч» / «5 мин» — для строки метаданных секции."""
+    if hours < 1:
+        return f"{max(1, round(hours * 60))} мин"
+    return f"{max(1, round(hours))} ч"
 
 
 def _period_text(hours: float) -> str:
-    """Формулировка периода для промпта: «24 часа» или «~30 ч»."""
+    """Формулировка периода для промпта: «24 часа», «~30 ч» или «~5 мин»."""
+    if hours < 1:
+        return f"~{max(1, round(hours * 60))} мин"
     h = max(1, round(hours))
     return "24 часа" if h == 24 else f"~{h} ч"
 
@@ -1207,20 +1236,20 @@ async def _build_digest(channels: list, since: datetime | None, until: datetime,
         st = _state_get(conn, ch) if use_watermark else None
         min_id = int(st["last_msg_id"] or 0) if st else 0
         last_run = st.get("last_run_at") if st else None
-        gap_h = (now_ts - float(last_run)) / 3600 if last_run else 0.0
-        if gap_h > GAP_WARN_HOURS:
-            gap_runs.append(float(last_run))
         if manual:
             ch_since = since
-        elif min_id and last_run and gap_h <= GAP_WARN_HOURS:
-            # Обычный/повторный прогон: окно от прошлого запуска (повтор после
-            # сбоя дочитывает пропущенное), повторы отсекает min_id.
+        elif last_run:
+            # Окно от прошлого успешного снимка (повтор после сбоя дочитывает
+            # пропущенное), точные повторы отсекает min_id.
             ch_since = datetime.fromtimestamp(float(last_run) - 60, timezone.utc)
-        elif min_id or last_run:
-            # Простой > GAP_WARN_HOURS: только последний период, не бэклог.
-            ch_since = hard_since
         else:
             ch_since = datetime.fromtimestamp(now_ts - HOURS_BACK * 3600, timezone.utc)
+        if not manual and ch_since < hard_since:
+            # Пришлось обрезать потолком: с прошлого выпуска прошло больше, чем
+            # MAX_WINDOW_HOURS — предупреждаем и не догоняем бэклог.
+            if last_run:
+                gap_runs.append(float(last_run))
+            ch_since = hard_since
         win_h = max((until - ch_since).total_seconds() / 3600, 0.01)
         plans.append({"ch": ch, "since": ch_since, "min_id": min_id, "win_h": win_h})
 
@@ -1260,10 +1289,10 @@ async def _build_digest(channels: list, since: datetime | None, until: datetime,
         first = datetime.fromtimestamp(min(gap_runs), timezone.utc).astimezone(MSK)
         gap_h = (now_ts - min(gap_runs)) / 3600
         sections.append(
-            f"⚠️ Дайджест не запускался с {first:%d.%m %H:%M} ({_fmt_gap(gap_h)}). "
-            f"Показан только последний период (окно до {MAX_WINDOW_HOURS:g} ч); "
-            f"пропущенное можно запросить вручную: "
-            f"`fetch_digest.py --since {first:%Y-%m-%d}`")
+            f"⚠️ С прошлого успешного выпуска прошло {_fmt_gap(gap_h)} "
+            f"(снимок {first:%d.%m %H:%M}). Показан только последний период "
+            f"(окно до {MAX_WINDOW_HOURS:g} ч); пропущенное можно запросить "
+            f"вручную: `fetch_digest.py --since {first:%Y-%m-%d}`")
 
     for r in results:
         title_line = f"## {r['title']} ({_channel_label(r['channel'])})"
@@ -1297,18 +1326,15 @@ async def _build_digest(channels: list, since: datetime | None, until: datetime,
         sections.append("\n".join(part))
 
     if persist and use_watermark:
+        run_ts = until.timestamp()
         for r in results:
             if r.get("error") or r.get("summary_failed"):
-                # Прогон отмечен, но watermark не двигаем: сообщения не попали
-                # в дайджест и должны попасть в следующий (повтор после сбоя).
-                _state_mark_run(conn, r["channel"])
+                # Ничего не отмечаем: следующий прогон повторит с прошлого
+                # успешного снимка (окно ограничено MAX_WINDOW_HOURS).
                 continue
             msgs = r["messages"]
-            if msgs:
-                newest = max(msgs, key=lambda m: m["id"])
-                _state_mark_run(conn, r["channel"], last_msg_id=int(newest["id"]))
-            else:
-                _state_mark_run(conn, r["channel"])
+            new_id = int(max(m["id"] for m in msgs)) if msgs else None
+            _state_mark_run(conn, r["channel"], last_msg_id=new_id, run_at=run_ts)
         _db_cleanup(conn)
 
     return sections
@@ -1401,7 +1427,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--search", metavar="QUERY",
                    help="поиск по сохранённой истории сообщений (FTS5, без LLM и Telegram)")
     p.add_argument("--days", type=float, metavar="N", help="для --search: ограничить последние N дней")
-    p.add_argument("--limit", type=int, default=15, metavar="N",
+    p.add_argument("--limit", type=int, metavar="N",
                    help="для --search: сколько результатов вывести (по умолчанию 15)")
     return p
 
@@ -1413,12 +1439,18 @@ async def main(argv: list[str] | None = None):
     # Top-level safety net: если что-то упало (Telethon down, channels.txt
     # missing, ...), печатаем *что-то* — пустой stdout cron трактует как
     # «нечего сообщать» и молча пропускает запуск.
-    args = _build_arg_parser().parse_args(sys.argv[1:] if argv is None else argv)
+    parser = _build_arg_parser()
+    args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+    if args.search is None and (args.days is not None or args.limit is not None):
+        parser.error("--days и --limit работают только вместе с --search")
     if args.search is not None:
-        ch_filter = _parse_channels_arg(args.channels) if args.channels else None
-        results = search_history(args.search, channels=ch_filter, days=args.days,
-                                 limit=args.limit)
-        print(format_search_results(args.search, results, days=args.days), flush=True)
+        try:
+            ch_filter = _parse_channels_arg(args.channels) if args.channels else None
+            results = search_history(args.search, channels=ch_filter, days=args.days,
+                                     limit=args.limit or 15)
+            print(format_search_results(args.search, results, days=args.days), flush=True)
+        except Exception as e:
+            print(f"🔎 Поиск не удался: {e}", flush=True)
         return
     try:
         since = _parse_when(args.since) if args.since else None

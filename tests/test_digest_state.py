@@ -31,7 +31,7 @@ m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 
 NOW = datetime.now(timezone.utc)
-MSGS = {"c1": [], "c2": [], "c4": []}
+MSGS = {"c1": [], "c2": [], "c4": [], "c5": [], "c6": []}
 
 
 class Msg:
@@ -122,7 +122,7 @@ async def main():
     MSGS["c1"].append(Msg(7, NOW, "свежий пост после простоя"))
     secs = await m.build_digest(channels=["c1"], persist=True)
     text = "\n\n".join(secs)
-    check("Дайджест не запускался с" in text and "окно до 30 ч" in text and "--since" in text,
+    check("С прошлого успешного выпуска прошло" in text and "окно до 30 ч" in text and "--since" in text,
           "простой: предупреждение с датой и подсказкой --since")
     check("*1 сообщений за 30 ч*" in text, "простой: взяты только новые после watermark")
     check(len(secs) == 3, "простой: баннер + предупреждение + секция канала")
@@ -241,9 +241,8 @@ async def main():
     finally:
         m.llm_chat = real_llm
     check("Не удалось построить саммари" in "\n\n".join(secs), "сбой LLM: секция с ошибкой")
-    st4 = dict(conn.execute("select * from state where channel='c4'").fetchone())
-    check(st4["last_msg_id"] == 0 and st4["last_run_at"],
-          "сбой LLM: last_run отмечен, watermark НЕ сдвинут")
+    row4 = conn.execute("select * from state where channel='c4'").fetchone()
+    check(row4 is None, "сбой LLM: state не тронут (watermark НЕ сдвинут)")
     secs = await m.build_digest(channels=["c4"], persist=True)
     check("*2 сообщений" in "\n\n".join(secs), "повтор после сбоя: сообщения взяты снова")
     st4 = dict(conn.execute("select * from state where channel='c4'").fetchone())
@@ -280,6 +279,44 @@ async def main():
         m.ollama_chat = real_ollama
         m.llm_chat = lambda prompt, use_cache=True: "SUMMARY"
     check(a1 == a2 and calls["n"] == 1, "llm_chat: повторный prompt из кэша (1 вызов)")
+
+    # 14. окно режется потолком при простое > 30 ч (даже < 36 ч) — с предупреждением
+    conn.execute("insert into state (channel,last_msg_id,last_run_at) values ('c6',0,?)",
+                 (time.time() - 33 * 3600,))
+    conn.commit()
+    MSGS["c6"].append(Msg(1, NOW, "сообщение после 33-часового простоя"))
+    secs = await m.build_digest(channels=["c6"], persist=True)
+    text = "\n\n".join(secs)
+    check("С прошлого успешного выпуска прошло" in text and "*1 сообщений за 30 ч*" in text,
+          "потолок окна: простой 33 ч → окно 30 ч + предупреждение")
+
+    # 15. last_run_at = момент снимка (until), а не конец прогона: сообщения,
+    #     пришедшие во время работы LLM, попадают в следующий выпуск
+    t1 = NOW - timedelta(minutes=30)
+    MSGS["c5"].append(Msg(1, NOW - timedelta(hours=2), "старое сообщение c5"))
+    secs = await m.build_digest(channels=["c5"], until=t1, persist=True)
+    check("*1 сообщений за" in "\n\n".join(secs), "снимок c5: взято сообщение до until")
+    st5 = dict(conn.execute("select * from state where channel='c5'").fetchone())
+    check(abs(st5["last_run_at"] - t1.timestamp()) < 1,
+          "снимок: last_run_at = until, а не время конца прогона")
+    MSGS["c5"].append(Msg(2, NOW - timedelta(minutes=10), "сообщение пришло, пока шёл LLM"))
+    secs = await m.build_digest(channels=["c5"], persist=True)
+    check("*1 сообщений" in "\n\n".join(secs), "следующий прогон взял сообщение, пришедшее во время прогона")
+    st5 = dict(conn.execute("select * from state where channel='c5'").fetchone())
+    check(st5["last_msg_id"] == 2, "watermark c5 = 2 (новое сообщение учтено)")
+
+    # 16. sanitize: ссылка из текста сообщения остаётся, выдуманная — вырезается
+    link_msgs = [{"id": 1, "date": NOW, "author": "", "reactions": 0, "link": None,
+                  "text": "Ссылка на https://t.me/foo/1 внутри поста"}]
+    real_llm2 = m.llm_chat
+    m.llm_chat = lambda prompt, use_cache=False: (
+        "Оставил https://t.me/foo/1 и выдумал https://t.me/evil/9")
+    try:
+        out = m.summarize("t", link_msgs)
+    finally:
+        m.llm_chat = real_llm2
+    check("https://t.me/foo/1" in out and "evil" not in out,
+          "sanitize: ссылка из текста остаётся, выдуманная вырезается")
 
     # 10. миграция: старая база без FTS-таблицы → rebuild при первом writable-подключении
     old_db = TMP / "old.db"
